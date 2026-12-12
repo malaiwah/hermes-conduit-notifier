@@ -5,6 +5,8 @@ profile a request acts for, and the plugin's own files.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
 import importlib
 import inspect
 import json
@@ -12,6 +14,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -1097,3 +1100,257 @@ async def _forward_to_chats_gateway(request: Request) -> Optional[Response]:
         return _gateway_unreachable(type(exc).__name__)
     kept = {name: value for name, value in answer_headers.items() if name.lower() in _ANSWER_HEADERS}
     return Response(content=content, status_code=status, headers=kept)
+
+
+# --- Daily caps kept across restarts and workers (notifier#1476) ---------------
+
+def _daily_counter_path(file_name: str, label: str = "Conduit") -> Optional[Path]:
+    """This profile's persisted daily counter *file_name*, under its plugin
+    data dir; None when Hermes' home isn't available (e.g. minimal tests)."""
+    try:
+        home = Path(_calls_home())
+    except ImportError as exc:
+        if exc.name != "hermes_constants":
+            raise
+        return None
+    except Exception:  # noqa: BLE001 — fall back to in-memory cap if home can't be resolved
+        logger.warning("%s could not resolve profile home for daily cap persistence", label, exc_info=True)
+        return None
+    return home / "plugin-data" / PLUGIN_NAME / file_name
+
+
+@contextlib.contextmanager
+def _daily_cap_lock(path: Path):
+    """Cross-process exclusive lock on ``path.with_suffix('.lock')`` (flock on POSIX,
+    first-byte msvcrt lock on Windows), opened owner-only and never through a symlink."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(".lock")
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        handle = os.fdopen(fd, "a+b")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            return
+        try:
+            import msvcrt
+        except ImportError:
+            yield
+            return
+        handle.seek(0)
+        for attempt in range(6):
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EDEADLK) or attempt == 5:
+                    raise
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _read_daily_counts(path: Path, today: str, label: str = "Conduit") -> Dict[str, int]:
+    """Reads today's per-profile counts from ``path``; previous days or damaged files read as empty."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
+        logger.warning("%s could not read daily cap file %s; starting fresh for today", label, path)
+        return {}
+    if not isinstance(raw, dict) or raw.get("day") != today:
+        return {}
+    counts = raw.get("counts")
+    if not isinstance(counts, dict):
+        return {}
+    return {k: v for k, v in counts.items() if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v > 0}
+
+
+def _write_daily_counts(path: Path, today: str, counts: Dict[str, int]) -> None:
+    """Atomically persists only ``today``'s non-zero counts (0o600), pruning previous days."""
+    payload = {"version": 1, "day": today, "counts": {k: v for k, v in counts.items() if v > 0}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+class PersistentDailyLimiter:
+    """Per-profile UTC daily call cap persisted atomically (0o600) under the
+    profile's plugin data dir (*file_name*) with cross-process locking, with an
+    in-memory fallback when no profile home is available. GPT-Live's API-billed
+    calls, predictions, side questions and the live voice token routes each
+    keep one (notifier#1476)."""
+
+    def __init__(
+        self,
+        limit: int,
+        *,
+        message: str,
+        file_name: str = "",
+        label: str = "Conduit",
+        clock: Callable[[], float] = time.time,
+        path_fn: Optional[Callable[[], Optional[Path]]] = None,
+        max_keys: int = LIMITER_MAX_KEYS,
+    ) -> None:
+        self.limit = limit
+        self.message = message
+        self.file_name = file_name
+        self.label = label
+        self.clock = clock
+        self.path_fn = path_fn
+        self.max_keys = max_keys
+        self._lock = threading.Lock()
+        self._day = ""
+        # Used strictly when path is None (or on OSError fallback).
+        self._counts: Dict[str, Dict[str, int]] = {}
+        self._active: Dict[int, tuple] = {}
+        self._seq = 0
+
+    def _today(self) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(self.clock()))
+
+    def _resolve_path(self) -> Optional[Path]:
+        if self.path_fn is not None:
+            return self.path_fn()
+        return _daily_counter_path(self.file_name, self.label) if self.file_name else None
+
+    def acquire(self, key: str, limit: Optional[int] = None) -> int:
+        cap = self.limit if limit is None else limit
+        today = self._today()
+        path = self._resolve_path()
+        with self._lock:
+            if self._day != today:
+                self._day = today
+                self._counts.clear()
+                self._active.clear()
+            if cap <= 0:
+                raise TokenError(429, self.message)
+            if path is not None:
+                # The file path is already scoped to this profile's HERMES_HOME,
+                # so aliases for the same home ("", "current", "default") share one counter.
+                slot_key = ""
+                persisted = False
+                try:
+                    with _daily_cap_lock(path):
+                        counts = _read_daily_counts(path, today, self.label)
+                        used = counts.get(slot_key, 0)
+                        if used >= cap:
+                            raise TokenError(429, self.message)
+                        counts[slot_key] = used + 1
+                        _write_daily_counts(path, today, counts)
+                        persisted = True
+                except TokenError:
+                    raise
+                except OSError:
+                    logger.warning("%s could not persist daily cap file %s; using in-memory fallback",
+                                   self.label, path, exc_info=True)
+                if persisted:
+                    self._seq += 1
+                    mint = self._seq
+                    self._active[mint] = (path, today, slot_key, True)
+                    return mint
+                bucket_key = str(path)
+                if bucket_key not in self._counts and len(self._counts) >= self.max_keys:
+                    self._counts.clear()
+            else:
+                slot_key = key
+                bucket_key = ""
+            bucket = self._counts.setdefault(bucket_key, {})
+            if slot_key and slot_key not in bucket and len(bucket) >= self.max_keys:
+                raise TokenError(429, self.message)
+            used = bucket.get(slot_key, 0)
+            if used >= cap:
+                raise TokenError(429, self.message)
+            bucket[slot_key] = used + 1
+            self._seq += 1
+            mint = self._seq
+            self._active[mint] = (path, today, slot_key, False)
+            return mint
+
+    def release(self, key: str, mint: Any) -> None:
+        with self._lock:
+            entry = self._active.pop(mint, None)
+            if entry is None:
+                return
+            path, day, slot_key, persisted = entry
+            effective_key = "" if path is not None else key
+            if day != self._today() or slot_key != effective_key:
+                return
+            if persisted and path is not None:
+                try:
+                    with _daily_cap_lock(path):
+                        counts = _read_daily_counts(path, day, self.label)
+                        used = counts.get(slot_key, 0)
+                        if used <= 0:
+                            return
+                        if used <= 1:
+                            counts.pop(slot_key, None)
+                        else:
+                            counts[slot_key] = used - 1
+                        _write_daily_counts(path, day, counts)
+                except OSError:
+                    logger.warning("%s could not update daily cap file %s on release", self.label, path, exc_info=True)
+                return
+            bucket_key = str(path) if path is not None else ""
+            bucket = self._counts.get(bucket_key)
+            if bucket is None:
+                return
+            used = bucket.get(slot_key, 0)
+            if used <= 1:
+                bucket.pop(slot_key, None)
+            else:
+                bucket[slot_key] = used - 1
+
+
+def _take_daily(limiter: PersistentDailyLimiter, setting: str) -> Any:
+    """A slot of ``limiter`` for today under the cap the plugin's ``setting``
+    names (helper_settings.daily_cap), or None, counting nothing, when the
+    host set no cap. Raises TokenError (429) past it. Run in the profile's scope:
+    the count is the profile's."""
+    try:
+        cap = int(_plugin_package_module("helper_settings").daily_cap(setting))
+    except Exception:  # noqa: BLE001 — a cap that can't be read is no cap, as when unset
+        logger.debug("Couldn't read the daily cap %s", setting, exc_info=True)
+        return None
+    if cap <= 0:
+        return None
+    return limiter.acquire("", limit=cap)
+
+
+def _give_back_daily(limiter: PersistentDailyLimiter, mint: Any) -> None:
+    """Hands back a slot ``_take_daily`` took for a call that never started."""
+    if mint is not None:
+        limiter.release("", mint)
+
+
+async def _scoped_take_daily(limiter: PersistentDailyLimiter, profile: Optional[str], setting: str) -> Any:
+    """``_take_daily`` in the profile's scope, refused as the routes' own limits are."""
+    try:
+        return await _run_scoped(profile, lambda: _take_daily(limiter, setting))
+    except TokenError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc), headers={"Cache-Control": "no-store"})

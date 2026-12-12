@@ -2944,6 +2944,16 @@ plugins:
         helpers_on_chat_model: true
 ```
 
+The same settings can cap, per profile and UTC day, what the model-backed
+routes start: `daily_predictions` (`POST /predict`), `daily_side_questions`
+(`POST /side-question`), `daily_grok_live_sessions` and
+`daily_gemini_qwen_live_sessions` (the two counted together). Each is 0 (no
+cap) unless set; past one the route answers 429 naming the setting (a Grok
+Live socket closes as rate limited), and the count is kept across restarts and
+dashboard workers, as GPT-Live's API-billed calls are. A request that never
+started (a bad body, a chat that isn't open, a token the provider refused)
+gives its slot back.
+
 ## Background review in Helper models (plugin 0.184+)
 
 Hermes runs a background review that decides what goes into memory and

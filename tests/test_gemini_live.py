@@ -328,3 +328,25 @@ def test_proxy_unavailable_returns_503_on_gemini_live_token(monkeypatch):
     assert response.status_code == 503
     assert response.headers["cache-control"] == "no-store"
     assert "CONDUIT_PUSH_PROXY" in response.json()["detail"]
+
+
+def test_a_daily_session_cap_refuses_past_it_and_a_failed_mint_gives_back(client, monkeypatch, tmp_path):
+    # notifier#1476: daily_gemini_qwen_live_sessions, off unless the host sets it.
+    import types
+
+    real = api.core._plugin_package_module
+    monkeypatch.setattr(api.core, "_plugin_package_module", lambda name: types.SimpleNamespace(
+        daily_cap=lambda key, home=None: {"daily_gemini_qwen_live_sessions": 2}.get(key, 0))
+        if name == "helper_settings" else real(name))
+    monkeypatch.setattr(api.gemini_qwen_live, "_live_daily", api.core.PersistentDailyLimiter(
+        0, message=api.gemini_qwen_live._live_daily.message, path_fn=lambda: tmp_path / "live-daily.json"))
+    url = "/api/plugins/conduit_push/gemini-live/token"
+
+    def refused(url, key, body):
+        raise api.core.TokenError(502, "Google said no")
+
+    monkeypatch.setattr(api.gemini_qwen_live, "_post_json", refused)
+    assert client.post(url).status_code == 502
+    monkeypatch.setattr(api.gemini_qwen_live, "_post_json", lambda url, key, body: {"name": "auth_tokens/xyz"})
+    assert [client.post(url).status_code for _ in range(3)] == [200, 200, 429]
+    assert "daily_gemini_qwen_live_sessions" in client.post(url).json()["detail"]

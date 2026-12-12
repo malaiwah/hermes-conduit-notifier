@@ -421,6 +421,23 @@ def mint_gemini_live_token(
 _mint_limiter = core._MintLimiter(MINT_LIMIT, MINT_WINDOW_S)
 _qwen_mint_limiter = core._MintLimiter(MINT_LIMIT, MINT_WINDOW_S, message="Too many Qwen Live token requests; try again shortly")
 _search_limiter = core._MintLimiter(SEARCH_LIMIT, SEARCH_WINDOW_S, message="Too many web searches; try again shortly")
+# Gemini Live and Qwen Live sessions a profile may start a day, together, when the host sets
+# daily_gemini_qwen_live_sessions (helper_settings); no cap otherwise (notifier#1476).
+LIVE_DAILY_SETTING = "daily_gemini_qwen_live_sessions"
+_live_daily = core.PersistentDailyLimiter(
+    0, file_name="gemini-qwen-live-daily.json", label="Gemini/Qwen Live",
+    message="This profile reached its daily limit of Gemini Live and Qwen Live sessions "
+            "(daily_gemini_qwen_live_sessions in the Conduit plugin's settings).")
+
+
+def _within_daily_cap(mint: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+    """``mint()`` counted against the day's cap; a token that wasn't minted gives its slot back."""
+    daily = core._take_daily(_live_daily, LIVE_DAILY_SETTING)
+    try:
+        return mint()
+    except BaseException:
+        core._give_back_daily(_live_daily, daily)
+        raise
 
 
 _search_executor = ThreadPoolExecutor(max_workers=SEARCH_WORKERS, thread_name_prefix="conduit-web-search")
@@ -444,7 +461,8 @@ async def create_gemini_live_token(response: Response, profile: Optional[str] = 
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
     try:
-        result = await core._run_scoped(profile, lambda: mint_gemini_live_token(limiter_key=core._limiter_key(profile)))
+        result = await core._run_scoped(profile, lambda: _within_daily_cap(
+            lambda: mint_gemini_live_token(limiter_key=core._limiter_key(profile))))
     except core.TokenError as exc:
         logger.warning("Gemini Live token request failed: %s", exc)
         raise HTTPException(status_code=exc.status, detail=str(exc), headers={"Cache-Control": "no-store"})
@@ -477,7 +495,8 @@ async def create_qwen_live_token(response: Response, profile: Optional[str] = No
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
     try:
-        result = await core._run_scoped(profile, lambda: mint_qwen_live_token(limiter_key=core._limiter_key(profile)))
+        result = await core._run_scoped(profile, lambda: _within_daily_cap(
+            lambda: mint_qwen_live_token(limiter_key=core._limiter_key(profile))))
     except core.TokenError as exc:
         logger.warning("Qwen Live token request failed: %s", exc)
         raise HTTPException(exc.status, str(exc), headers={"Cache-Control": "no-store"})

@@ -90,3 +90,19 @@ def test_the_task_descriptions_say_unset_doesnt_run():
     for module in (work.work_watch, work.work_claims):
         assert "helpers_on_chat_model" in module.TASK_DESCRIPTION
         assert "Unset, the bot's own model" not in module.TASK_DESCRIPTION
+
+
+@pytest.mark.parametrize("text, cap", [("", 0), ("        daily_predictions: 25\n", 25),
+                                       ("        daily_predictions: 0\n", 0),
+                                       ("        daily_predictions: -3\n", 0),
+                                       ("        daily_predictions: true\n", 0),
+                                       ("        daily_predictions: lots\n", 0)])
+def test_a_daily_cap_is_a_whole_number_or_none(host, text, cap):
+    host.settings(text or "        other: 1\n")
+    assert helper_settings.daily_cap("daily_predictions", host.root) == cap
+
+
+def test_the_manifest_declares_every_daily_cap():
+    schema = yaml.safe_load((ROOT / "plugin.yaml").read_text(encoding="utf-8"))["config_schema"]
+    for key in helper_settings.DAILY_KEYS:
+        assert schema[key]["type"] == "int" and schema[key]["default"] == 0

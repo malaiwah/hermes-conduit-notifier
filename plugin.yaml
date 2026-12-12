@@ -98,3 +98,33 @@ config_schema:
       conduit_predict). With none picked, off skips them (a fast prediction
       is refused with a reason); on lets the chat's own model answer them, as
       before plugin notifier#1476. Read from the root profile.
+  daily_predictions:
+    type: int
+    default: 0
+    label: Predictions a day
+    description: >-
+      Predictions (POST /predict) each profile may ask for in a UTC day,
+      counted across restarts; 0 sets no cap. Read from the root profile.
+  daily_side_questions:
+    type: int
+    default: 0
+    label: Side questions a day
+    description: >-
+      Side questions (Conduit's step summaries, POST /side-question) each
+      profile may ask in a UTC day, counted across restarts; 0 sets no cap.
+      Read from the root profile.
+  daily_grok_live_sessions:
+    type: int
+    default: 0
+    label: Grok Live sessions a day
+    description: >-
+      Grok Live calls each profile may start in a UTC day, counted across
+      restarts; 0 sets no cap. Read from the root profile.
+  daily_gemini_qwen_live_sessions:
+    type: int
+    default: 0
+    label: Gemini Live and Qwen Live sessions a day
+    description: >-
+      Gemini Live and Qwen Live calls each profile may start in a UTC day,
+      together, counted across restarts; 0 sets no cap. Read from the root
+      profile.

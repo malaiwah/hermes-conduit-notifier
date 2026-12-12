@@ -89,6 +89,13 @@ _grok_live_status_limiter = core._MintLimiter(GROK_LIVE_STATUS_LIMIT, GROK_LIVE_
                                          message="Too many Grok Live status checks; try again shortly")
 # Open relays by limiter key. Only touched on the event loop, so no lock.
 _grok_live_open: Dict[str, int] = {}
+# Grok Live sessions a profile may start a day, when the host sets daily_grok_live_sessions
+# (helper_settings); no cap otherwise (notifier#1476).
+GROK_LIVE_DAILY_SETTING = "daily_grok_live_sessions"
+_grok_live_daily = core.PersistentDailyLimiter(
+    0, file_name="grok-live-daily.json", label="Grok Live",
+    message="This profile reached its daily limit of Grok Live sessions (daily_grok_live_sessions in the "
+            "Conduit plugin's settings).")
 
 
 def _grok_live_settings() -> Dict[str, Any]:
@@ -380,8 +387,13 @@ def _grok_live_socket_setup(profile: Optional[str]) -> Tuple[str, str, str]:
     """
     _grok_live_host_limiter.acquire("")
     _grok_live_limiter.acquire(core._limiter_key(profile))
-    token, auth = grok_live_credentials()
-    return token, auth, grok_live_model_voice()[0]
+    daily = core._take_daily(_grok_live_daily, GROK_LIVE_DAILY_SETTING)
+    try:
+        token, auth = grok_live_credentials()
+        return token, auth, grok_live_model_voice()[0]
+    except BaseException:
+        core._give_back_daily(_grok_live_daily, daily)
+        raise
 
 
 @router.websocket("/grok-live/socket")

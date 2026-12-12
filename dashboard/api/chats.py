@@ -375,6 +375,12 @@ PREDICT_NO_FAST_MODEL = ("No fast model is set for predictions on this host: pic
                          "helpers_on_chat_model setting lets the chat's model answer for the fast one.)")
 _predict_limiter = core._MintLimiter(PREDICT_LIMIT, PREDICT_WINDOW_S,
                                 message="Too many predictions; try again shortly")
+# Optional per-profile caps a day (helper_settings: daily_predictions, daily_side_questions), counted across
+# restarts and dashboard workers; none unless the host sets one (notifier#1476).
+_predict_daily = core.PersistentDailyLimiter(
+    0, file_name="predictions-daily.json", label="Predictions",
+    message="This profile reached its daily limit of predictions (daily_predictions in the Conduit plugin's "
+            "settings).")
 _predict_module: Any = None
 _predict_lock = threading.Lock()
 # Chats with a fork running, by runtime session id (one dict for the whole
@@ -621,12 +627,15 @@ async def post_predict(request: Request, response: Response, profile: Optional[s
     # whatever ?profile= names, so a bucket per profile could be sidestepped.
     await core._scoped_acquire(_predict_limiter, profile, key="")
     body = await core._read_json_body(request, PREDICT_MAX_BODY_BYTES)
+    daily = await core._scoped_take_daily(_predict_daily, profile, "daily_predictions")
     try:
         module, asked, session, agent = _predict_request(body)
         future = start_prediction(module, asked, session, agent)
     except core.TokenError as exc:
+        core._give_back_daily(_predict_daily, daily)
         raise HTTPException(status_code=exc.status, detail=str(exc), headers=no_store)
     except Exception as exc:
+        core._give_back_daily(_predict_daily, daily)
         raise core._unexpected("predict", exc, feature="Predictions")
     try:
         # Not cancelled on a timeout (it's already running): the fork ends on
@@ -669,6 +678,10 @@ SIDE_QUESTION_PER_CHAT = 2
 SIDE_QUESTION_MAX_WAIT_S, SIDE_QUESTION_DEFAULT_WAIT_S = 110.0, 90.0
 _side_question_limiter = core._MintLimiter(SIDE_QUESTION_LIMIT, SIDE_QUESTION_WINDOW_S,
                                            message="Too many side questions; try again shortly")
+_side_question_daily = core.PersistentDailyLimiter(
+    0, file_name="side-questions-daily.json", label="Side questions",
+    message="This profile reached its daily limit of side questions (daily_side_questions in the Conduit "
+            "plugin's settings).")
 _side_question_lock = threading.Lock()
 # Side questions running, by runtime session id: how many each.
 _side_question_running: Dict[str, int] = {}
@@ -779,14 +792,18 @@ async def post_side_question(request: Request, response: Response,
     # chat's own profile whatever ?profile= names.
     await core._scoped_acquire(_side_question_limiter, profile, key="")
     body = await core._read_json_body(request, SIDE_QUESTION_MAX_BODY_BYTES)
+    daily = await core._scoped_take_daily(_side_question_daily, profile, "daily_side_questions")
     try:
         session_id, question, wait_s = _side_question_body(body)
         future = start_side_question(session_id, question)
     except ValueError as exc:
+        core._give_back_daily(_side_question_daily, daily)
         raise HTTPException(status_code=400, detail=str(exc), headers=no_store)
     except core.TokenError as exc:
+        core._give_back_daily(_side_question_daily, daily)
         raise HTTPException(status_code=exc.status, detail=str(exc), headers=no_store)
     except Exception as exc:
+        core._give_back_daily(_side_question_daily, daily)
         raise core._unexpected("side question", exc, feature="Side questions")
     try:
         text = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)), timeout=wait_s + 1.0)

@@ -446,3 +446,41 @@ def test_a_host_that_allows_it_answers_fast_on_the_chats_model(gateway, client, 
     response = client.post(f"{BASE}/predict", json={"session_id": "s1", "kind": "replies", "model": "fast"})
     assert response.status_code == 200
     assert gateway.asked[0][3] == {}
+
+
+@pytest.fixture
+def caps(monkeypatch, tmp_path):
+    """The host's daily caps (helper_settings), counted in a file of this test's own."""
+    settings = {}
+    real = api.core._plugin_package_module
+
+    def package_module(name):
+        if name == "helper_settings":
+            return types.SimpleNamespace(daily_cap=lambda key, home=None: settings.get(key, 0),
+                                         chat_model_allowed=lambda home=None: False)
+        return real(name)
+
+    monkeypatch.setattr(api.core, "_plugin_package_module", package_module)
+    monkeypatch.setattr(api.chats, "_predict_daily", api.core.PersistentDailyLimiter(
+        0, message=api.chats._predict_daily.message, path_fn=lambda: tmp_path / "predictions-daily.json"))
+    return settings
+
+
+def test_with_no_daily_cap_nothing_is_counted(gateway, client, caps, tmp_path):
+    gateway._sessions["s1"] = {"agent": FakeAgent([])}
+    for _ in range(3):
+        assert client.post(f"{BASE}/predict", json={"session_id": "s1", "kind": "replies"}).status_code == 200
+    assert not (tmp_path / "predictions-daily.json").exists()
+
+
+def test_a_daily_cap_refuses_past_it_and_a_request_that_never_started_gives_back(gateway, client, caps):
+    caps["daily_predictions"] = 2
+    gateway._sessions["s1"] = {"agent": FakeAgent([])}
+    # A chat that isn't open never starts: its slot comes back.
+    assert client.post(f"{BASE}/predict", json={"session_id": "gone", "kind": "replies"}).status_code == 404
+    for _ in range(2):
+        assert client.post(f"{BASE}/predict", json={"session_id": "s1", "kind": "replies"}).status_code == 200
+    refused = client.post(f"{BASE}/predict", json={"session_id": "s1", "kind": "replies"})
+    assert refused.status_code == 429
+    assert "daily_predictions" in refused.json()["detail"]
+    assert len(gateway.asked) == 2
