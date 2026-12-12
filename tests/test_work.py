@@ -1,6 +1,7 @@
 """Bot workstreams (work_store, work_broker, work_tool;
 designs/bot-mode-coordinator): a bot's Bot Chat coordinates work sessions
 of its own, names them by ref only, and keeps to its policy."""
+import importlib
 import contextvars
 import threading
 from collections import OrderedDict
@@ -9210,5 +9211,8 @@ def test_the_reply_check_is_scoped_to_the_bots_own_profile(on, hermes, home, mon
     monkeypatch.setattr(work.work_claims, "_ctx", types.SimpleNamespace(llm=Llm()))
     monkeypatch.setattr(work.work_claims, "_task", False)
     monkeypatch.setattr(work.work_watch, "_profile_scope", lambda where: Scope(where))
+    # A host that picked the reply check's model (helper_settings).
+    monkeypatch.setattr(importlib.import_module(work.__package__ + ".helper_settings"), "may_run",
+                        lambda task, where=None: True)
     assert work.work_claims.claims_start(home, "ask", "reply", ["- W1"]) is False
     assert seen == [home]

@@ -40,7 +40,8 @@ logger = logging.getLogger(__name__)
 TASK = "conduit_work_watch"
 TASK_NAME = "Conduit work watch"
 TASK_DESCRIPTION = ("Reads what a bot's workstreams report while they work and tells its Bot Chat when one may "
-                    "affect another (Conduit: Edit Bot > Work > Coordination). Unset, the bot's own model reads "
+                    "affect another (Conduit: Edit Bot > Work > Coordination). Unset, the watch doesn't run, "
+                    "unless the Conduit plugin's helpers_on_chat_model setting lets the bot's own model read "
                     "them.")
 # Reports a moment apart are read together.
 BATCH_S = 4.0
@@ -256,6 +257,14 @@ def _ask(home: Path, instructions: str, text: str) -> tuple[Any, int]:
     return getattr(result, "parsed", None), int(getattr(usage, "total_tokens", 0) or 0)
 
 
+def _may_run(home: Path) -> bool:
+    """Whether the watch has a model of its own, or leave to use the bot's (helper_settings)."""
+    from . import helper_settings
+
+    with _profile_scope(home):
+        return helper_settings.may_run(TASK, home)
+
+
 def _profile_scope(home: Path) -> Any:
     """The bot's own home, config and secrets for a read.
 
@@ -345,6 +354,11 @@ def check(home: Path, words: Any = (), ask: Optional[Callable[[str, str], tuple[
     if _calls_capped(store, now):
         logger.info("conduit_push: work watch reached its hourly read cap (%d/h); skipping %d line(s) of %s",
                     CALLS_PER_HOUR, len(new), ", ".join(sorted(sources)))
+        store.set_meta(_CURSOR, str(last))
+        return None
+    if ask is None and not _may_run(home):
+        # No model of its own and no leave to use the bot's: the lines stay on the board unread
+        # (helper_settings, notifier#1476).
         store.set_meta(_CURSOR, str(last))
         return None
     flags = store.ledger(since=now - 3600.0, kinds=("flag",), limit=FLAGS_COUNTED)

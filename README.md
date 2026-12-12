@@ -1917,7 +1917,8 @@ and every bot's own setting too:
   turn that called no work tool that acts (`work_start`, `work_send` and the
   rest; listing or reading doesn't count) and handed nothing on, is read by
   a helper model ("Conduit reply check" in Hermes' helper models; unset, the
-  bot's own model). When it says work started or was sent ("On it … [Open
+  check doesn't run unless the plugin's `helpers_on_chat_model` setting lets
+  the bot's own model read it). When it says work started or was sent ("On it … [Open
   W53]" over yesterday's finished work, with no call), the Bot Chat gets a
   work update right after: nothing started, so make the call now (the next
   step of a job to its own workstream with `work_send`) and tell you in a
@@ -2110,8 +2111,9 @@ and every bot's own setting too:
   never messages a workstream, and what the Bot Chat does about it follows
   your Coordination setting. It is one of Hermes' helper models ("Conduit
   work watch" under Models, or Watch Model under Coordination in Conduit's
-  Edit Bot > Work), the bot's own model until you pick another; a small
-  fast one is enough. It reads only when a bot has more than one
+  Edit Bot > Work); a small fast one is enough. Until you pick one the watch
+  doesn't read (the reports stay on the board), unless the plugin's
+  `helpers_on_chat_model` setting lets the bot's own model read them. It reads only when a bot has more than one
   open workstream and Coordination isn't off (work that finished, stopped
   or failed more than six hours ago and waits to be resolved no longer
   counts as other work, plugin 0.168.1+), may make at most thirty watch
@@ -2912,13 +2914,35 @@ release helper use client-only cleanup too.
   answers `{"fast_model": "<model>" | null, "today": <count>}`.
 - `"model": "fast"` answers on `auxiliary.conduit_predict` (`provider`,
   `model`) from the chat's profile config, from a digest of the chat instead
-  of the warm cache; without it the chat's own model answers. Usage is
+  of the warm cache. Without it the request is refused (409, saying so),
+  unless the plugin's `helpers_on_chat_model` setting lets the chat's own
+  model answer; `"model": "chat"` always asks the chat's own model. Usage is
   billed to the chat, like `/btw`. From plugin 0.124 the plugin registers
   `conduit_predict` as a helper model ("Conduit predictions"), so Hermes'
   `/api/model/auxiliary` lists it and `/api/model/set` sets it, from Conduit
   (Models & providers > Helper models) or Hermes' Models page.
 - The chat must be live in this dashboard (404 otherwise). On a Hermes without
   the fork's parts the route falls back to its plain side question.
+
+## Helpers with no model of their own
+
+The work watch, the reply check and fast predictions each have a Hermes
+helper model ("Conduit work watch", "Conduit reply check", "Conduit
+predictions"). Hermes answers a helper left on auto with the chat's own
+model, so until you pick one, these don't run on it (notifier#1476): the
+watch leaves the reports on the board unread, the reply check is skipped as
+if it failed, and a fast prediction is refused with a 409 that says so. To let
+the chat's own model answer them as before, turn on the plugin's
+`helpers_on_chat_model` setting (Hermes' Plugins page, or the root profile's
+`config.yaml`; read again when it changes):
+
+```yaml
+plugins:
+  entries:
+    conduit_push:
+      settings:
+        helpers_on_chat_model: true
+```
 
 ## Background review in Helper models (plugin 0.184+)
 

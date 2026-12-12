@@ -33,8 +33,9 @@ logger = logging.getLogger("hermes.plugins.conduit_push")
 TASK = "conduit_reply_check"
 TASK_NAME = "Conduit reply check"
 TASK_DESCRIPTION = ("Reads a Bot Chat reply that shows a workstream's card from a turn that called no work tool, "
-                    "and says whether it claims work started that never did (Conduit). Unset, the bot's own model "
-                    "reads it.")
+                    "and says whether it claims work started that never did (Conduit). Unset, the check doesn't "
+                    "run, unless the Conduit plugin's helpers_on_chat_model setting lets the bot's own model "
+                    "read it.")
 CALL_TIMEOUT_S = 45.0
 # A reasoning model can think its way through a small budget (notifier issue 848).
 MAX_TOKENS = 1_000
@@ -84,11 +85,15 @@ def claims_start(home: Path, ask: str, reply: str, linked: list[str]) -> Optiona
     llm = getattr(_ctx, "llm", None)
     if llm is None:
         return None
+    from . import helper_settings
     from .pulse import closed_schema
     from .work_watch import _profile_scope
 
     try:
         with _profile_scope(home):
+            if not helper_settings.may_run(TASK, home):
+                # No model of its own and no leave to use the bot's: unread, as a failed read is.
+                return None
             result = llm.complete_structured(
                 instructions=INSTRUCTIONS, input=[{"type": "text", "text": page(ask, reply, linked)}],
                 json_schema=closed_schema(SCHEMA), task=TASK if _task else None, purpose="conduit reply check",

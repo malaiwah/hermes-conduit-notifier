@@ -789,6 +789,7 @@ def test_the_model_call_sees_the_scope_the_read_enters(on, hermes, home, monkeyp
         llm = Llm()
 
     monkeypatch.setattr(watch, "_profile_scope", lambda where: Scope())
+    monkeypatch.setattr(watch, "_may_run", lambda where: True)  # a host that picked the watch's model
     monkeypatch.setattr(watch, "_ctx", Ctx())
     monkeypatch.setattr(watch, "_tell", lambda *args: None)
     monkeypatch.setattr(watch, "BATCH_S", 0.01)
@@ -878,3 +879,24 @@ def test_catch_up_does_not_schedule_a_read_when_hourly_call_cap_is_reached(on, h
     monkeypatch.setattr(watch, "noticed", lambda *args, **kwargs: scheduled.append(args))
     assert watch.catch_up(home) is False
     assert scheduled == []
+
+
+def test_with_no_model_of_its_own_the_watch_reads_nothing(on, hermes, home, told, monkeypatch):
+    # notifier#1476: unset, the watch doesn't fall back to the bot's own model.
+    asked = []
+
+    class Llm:
+        def complete_structured(self, **kwargs):
+            asked.append(kwargs)
+            return type("Result", (), {"parsed": {"flag": False}, "usage": None})()
+
+    monkeypatch.setattr(watch, "_ctx", type("Ctx", (), {"llm": Llm()})())
+    monkeypatch.setattr(watch, "_may_run", lambda where: False)
+    two(on)
+    call("work_progress", {"found": "the v1 users API is gone"}, session_id=WORKER)
+    assert watch.check(home) is None
+    assert asked == []
+    # The lines are past: a later read doesn't pick them up again.
+    monkeypatch.setattr(watch, "_may_run", lambda where: True)
+    assert watch.check(home) is None
+    assert asked == []

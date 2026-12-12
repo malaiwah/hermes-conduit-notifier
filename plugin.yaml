@@ -88,3 +88,13 @@ config_schema:
       rooms with other people's agents, and the disband cleanup) to rooms
       Conduit made, for a Hermes others use group rooms on too. Read from the
       root profile.
+  helpers_on_chat_model:
+    type: bool
+    default: false
+    label: Helpers on the chat's model
+    description: >-
+      The work watch, the reply check and fast predictions each have a Hermes
+      auxiliary task (conduit_work_watch, conduit_reply_check,
+      conduit_predict). With none picked, off skips them (a fast prediction
+      is refused with a reason); on lets the chat's own model answer them, as
+      before plugin notifier#1476. Read from the root profile.

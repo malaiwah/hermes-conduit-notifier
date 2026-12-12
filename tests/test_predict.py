@@ -423,3 +423,26 @@ def test_on_the_listener_a_failed_agent_lookup_isnt_read_as_a_let_go_agent(gatew
     assert "couldn't read the chat's agent" in response.text
     assert "isn't loaded" not in response.text
     assert not gateway.asked and authority
+
+
+def test_a_fast_request_with_no_fast_model_is_refused_with_a_reason(gateway, client, monkeypatch):
+    # notifier#1476: no silent fall back to the chat's own model.
+    gateway._sessions["s1"] = {"agent": FakeAgent([])}
+    monkeypatch.setattr(api.chats, "_predict_fast_model", lambda: {})
+    monkeypatch.setattr(api.chats, "_chat_model_allowed", lambda: False)
+    response = client.post(f"{BASE}/predict", json={"session_id": "s1", "kind": "replies", "model": "fast"})
+    assert response.status_code == 409
+    assert "auxiliary.conduit_predict" in response.json()["detail"]
+    assert not gateway.asked
+    assert client.get(f"{BASE}/predict").json()["today"] == 0
+    # The chat's own model, asked for by name, still answers.
+    assert client.post(f"{BASE}/predict", json={"session_id": "s1", "kind": "replies"}).status_code == 200
+
+
+def test_a_host_that_allows_it_answers_fast_on_the_chats_model(gateway, client, monkeypatch):
+    gateway._sessions["s1"] = {"agent": FakeAgent([])}
+    monkeypatch.setattr(api.chats, "_predict_fast_model", lambda: {})
+    monkeypatch.setattr(api.chats, "_chat_model_allowed", lambda: True)
+    response = client.post(f"{BASE}/predict", json={"session_id": "s1", "kind": "replies", "model": "fast"})
+    assert response.status_code == 200
+    assert gateway.asked[0][3] == {}

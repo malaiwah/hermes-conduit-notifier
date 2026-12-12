@@ -112,6 +112,12 @@ def root_home(home: Any = None) -> Optional[Path]:
     return home
 
 
+def plugin_settings(home: Any = None) -> dict[str, Any]:
+    """The plugin's whole settings section in the root profile's config.yaml,
+    read as for the room settings (helper_settings reads its own there)."""
+    return dict(_section(home))
+
+
 def _section(home: Any) -> dict[str, Any]:
     root = root_home(home)
     if root is None:

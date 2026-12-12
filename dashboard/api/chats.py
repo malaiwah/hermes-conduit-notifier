@@ -354,7 +354,9 @@ async def post_browser_closed(request: Request, response: Response) -> Dict[str,
 # nothing saved), but only to the device that asked: prompt.btw's answer goes
 # to every client, and Hermes Desktop shows it as a note. The fork runs on the
 # chat's own model, or on `auxiliary.conduit_predict` ({provider, model}) in
-# the chat's profile config when Conduit asks for the fast one.
+# the chat's profile config when Conduit asks for the fast one. With none set,
+# a fast request is refused unless the host's helpers_on_chat_model setting
+# lets the chat's own model answer it (helper_settings).
 
 PREDICT_LIMIT = 40
 PREDICT_WINDOW_S = 60.0
@@ -368,6 +370,9 @@ PREDICT_MAX_BODY_BYTES = 40960
 PREDICT_MAX_RUNNING = 4
 PREDICT_FORK_ITERATIONS = 3
 PREDICT_TASK = "conduit_predict"
+PREDICT_NO_FAST_MODEL = ("No fast model is set for predictions on this host: pick one for auxiliary.conduit_predict "
+                         "in Hermes' settings, or ask with the chat's own model. (The Conduit plugin's "
+                         "helpers_on_chat_model setting lets the chat's model answer for the fast one.)")
 _predict_limiter = core._MintLimiter(PREDICT_LIMIT, PREDICT_WINDOW_S,
                                 message="Too many predictions; try again shortly")
 _predict_module: Any = None
@@ -402,6 +407,15 @@ def _predict_profile_scope(session: dict) -> Any:
     server = sys.modules.get("tui_gateway.server")
     scope = getattr(server, "_session_profile_runtime_scope", None)
     return scope(session) if callable(scope) else contextlib.nullcontext()
+
+
+def _chat_model_allowed() -> bool:
+    """Whether a helper with no model of its own may run on the chat's (helper_settings)."""
+    try:
+        return bool(core._plugin_package_module("helper_settings").chat_model_allowed())
+    except Exception:  # noqa: BLE001 — the safe side is not to spend the chat's model
+        logger.debug("Couldn't read the helper settings", exc_info=True)
+        return False
 
 
 def _predict_fast_model() -> Dict[str, Any]:
@@ -521,6 +535,10 @@ def _answer_prediction(module: Any, request: Any, session: dict, agent: Any) -> 
     scope = core._authority_scope(session["authority"]) if "authority" in session else _predict_profile_scope(session)
     with scope:
         task_cfg = _predict_fast_model() if request.model == "fast" else {}
+        if request.model == "fast" and not task_cfg and not _chat_model_allowed():
+            # Asked for the fast model, and none is set: the chat's own model only when the host allows it
+            # (helper_settings, notifier#1476).
+            raise core.TokenError(409, PREDICT_NO_FAST_MODEL)
         text = _predict_fork_answer(agent, history, module.question(request), task_cfg)
     today = time.strftime("%Y-%m-%d")
     with _predict_lock:
