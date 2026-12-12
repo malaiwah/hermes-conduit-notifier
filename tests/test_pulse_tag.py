@@ -253,6 +253,20 @@ def hooked(live, monkeypatch, draws=True):
     return plugin, pulse_tag
 
 
+def test_with_pulse_off_the_hooks_tell_the_turn_once_and_add_one_off_line(live, monkeypatch):
+    # notifier#1476 review: the off note and the reply's line, end to end through the hooks.
+    plugin, pulse_tag = hooked(live, monkeypatch)
+    live.store.set("enabled", False)
+    said(live, "@pulse water the plants")
+    note = plugin._pulse_tag_note(CHAT, "t1", "@pulse water the plants", "tui")
+    assert note == pulse_tag.OFF_NOTE and "conduit_pulse_add" not in note
+    out = plugin._transform_llm_output(response_text="Your plants will be fine.", session_id=CHAT, model="m",
+                                       platform="tui", turn_id="t1")
+    assert out.startswith("Your plants will be fine.\n\n") and out.count("::conduit-pulse{") == 1
+    assert 'error="pulse_off"' in out
+    assert live.store.open_items("commitment") == []
+
+
 def test_the_hooks_tell_the_turn_and_line_its_reply(live, monkeypatch):
     on(live)
     plugin, pulse_tag = hooked(live, monkeypatch)
